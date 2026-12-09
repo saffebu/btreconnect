@@ -40,6 +40,11 @@ class ReconnectService : Service() {
     private val proxies = mutableMapOf<Int, BluetoothProfile>()
     private var adapter: BluetoothAdapter? = null
 
+    private var lastTickAt = 0L
+    private var idleTicks = 0      // сколько проверок подряд никто не подключён
+    private var backupTicks = 0    // сколько проверок подряд работает запасной
+    private var switchNow = false  // попросили срочно вернуть основной
+
     private val listener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
             proxies[profile] = proxy
@@ -53,15 +58,18 @@ class ReconnectService : Service() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             log("событие: ${i.action?.substringAfterLast('.')}")
-            // любое событие: проверяем быстрее, не ждём следующего тика
-            handler.removeCallbacks(tick)
-            handler.postDelayed(tick, 3000)
+            // ускоряем проверку, но не чаще чем раз в 5 секунд
+            if (System.currentTimeMillis() - lastTickAt > 5000) {
+                handler.removeCallbacks(tick)
+                handler.postDelayed(tick, 3000)
+            }
         }
     }
 
     private val tick = object : Runnable {
         override fun run() {
-            try { check() } catch (e: Exception) { log("ошибка: ${e.message}") }
+            lastTickAt = System.currentTimeMillis()
+            try { checkConnection() } catch (e: Exception) { log("ошибка: ${e.message}") }
             handler.postDelayed(this, CHECK_EVERY_MS)
         }
     }
@@ -96,29 +104,82 @@ class ReconnectService : Service() {
         handler.postDelayed(tick, 3000)
     }
 
-    private fun check() {
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.getBooleanExtra("switch_now", false) == true) {
+            switchNow = true
+            handler.removeCallbacks(tick)
+            handler.post(tick)
+        }
+        return START_STICKY
+    }
+
+    private fun hasState(d: BluetoothDevice, state: Int): Boolean =
+        proxies.values.any { it.getConnectionState(d) == state }
+
+    private fun nameOf(d: BluetoothDevice): String {
+        val n = try { d.name } catch (e: Exception) { null }
+        return n ?: d.address
+    }
+
+    private fun connectAll(d: BluetoothDevice) {
+        proxies.values.forEach { connectViaReflection(it, d) }
+    }
+
+    private fun checkConnection() {
         val a = adapter ?: return
         if (!a.isEnabled) {
             log("bluetooth выключен, включаю")
             a.enable()
             return
         }
-        val mac = getSharedPreferences("p", MODE_PRIVATE).getString("mac", null) ?: return
-        val device = a.getRemoteDevice(mac)
+        // телефоны по приоритету: сначала основной, потом запасной
+        val macs = listOfNotNull(Prefs.primary(this), Prefs.secondary(this)).distinct()
+        if (macs.isEmpty()) return
+        if (proxies.isEmpty()) {
+            log("профили ещё не готовы, жду")
+            return
+        }
+        val devices = macs.map { a.getRemoteDevice(it) }
+        val first = devices[0]
+        val active = devices.firstOrNull { hasState(it, BluetoothProfile.STATE_CONNECTED) }
 
-        var connected = 0
-        for ((id, proxy) in proxies) {
-            val state = proxy.getConnectionState(device)
-            when (state) {
-                BluetoothProfile.STATE_CONNECTED -> connected++
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    log("профиль $id отключён, подключаю")
-                    connectViaReflection(proxy, device)
+        when {
+            active != null -> {
+                idleTicks = 0
+                // дотягиваем профили, которые у подключённого телефона отвалились
+                proxies.forEach { (id, proxy) ->
+                    if (proxy.getConnectionState(active) == BluetoothProfile.STATE_DISCONNECTED) {
+                        log("профиль $id у ${nameOf(active)} отключён, подключаю")
+                        connectViaReflection(proxy, active)
+                    }
                 }
-                else -> {} // уже подключается
+                if (active != first) {
+                    // работает запасной: раз в минуту (или сразу по кнопке) пробуем основной
+                    backupTicks++
+                    val time = switchNow || backupTicks % 4 == 0
+                    if (time && !hasState(first, BluetoothProfile.STATE_CONNECTING)) {
+                        log("сейчас запасной, пробую вернуть ${nameOf(first)}")
+                        connectAll(first)
+                    }
+                } else {
+                    backupTicks = 0
+                }
+                switchNow = false
+                updateNotification("Подключено: ${nameOf(active)}")
+            }
+            devices.any { hasState(it, BluetoothProfile.STATE_CONNECTING) } ->
+                updateNotification("Подключаюсь…")
+            else -> {
+                backupTicks = 0
+                switchNow = false
+                // три попытки основного, четвёртая запасного, и так по кругу
+                val target = if (devices.size > 1 && idleTicks % 4 == 3) devices[1] else first
+                idleTicks++
+                log("никто не подключён, пробую ${nameOf(target)}")
+                connectAll(target)
+                updateNotification("Ищу телефон")
             }
         }
-        updateNotification(if (connected > 0) "Подключено" else "Ищу телефон")
     }
 
     private fun connectViaReflection(proxy: BluetoothProfile, device: BluetoothDevice) {
@@ -142,8 +203,6 @@ class ReconnectService : Service() {
     private fun updateNotification(text: String) {
         getSystemService(NotificationManager::class.java).notify(1, notification(text))
     }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)

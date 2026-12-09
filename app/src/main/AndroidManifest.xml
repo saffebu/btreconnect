@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
+        android:icon="@mipmap/ic_launcher"
         android:label="BT Reconnect"
         android:theme="@android:style/Theme.Material.Light">
 
