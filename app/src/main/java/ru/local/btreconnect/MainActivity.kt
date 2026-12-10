@@ -17,6 +17,7 @@ import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 
 class MainActivity : Activity() {
 
@@ -28,9 +29,10 @@ class MainActivity : Activity() {
 
     private val refresh = object : Runnable {
         override fun run() {
-            synchronized(ReconnectService.logLines) {
-                logView.text = ReconnectService.logLines.joinToString("\n")
-            }
+            val f: File = ReconnectService.fileFor(this@MainActivity)
+            logView.text = try {
+                if (f.exists()) f.readLines().takeLast(80).asReversed().joinToString("\n") else ""
+            } catch (e: Exception) { "" }
             handler.postDelayed(this, 2000)
         }
     }
