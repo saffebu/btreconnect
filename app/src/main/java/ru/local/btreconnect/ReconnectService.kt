@@ -34,6 +34,12 @@ class ReconnectService : Service() {
 
         fun fileFor(c: Context): File = File(c.filesDir, "log.txt")
 
+        // Вызывается и из службы, и из экрана приложения
+        fun setup(c: Context) {
+            file = fileFor(c)
+            fileEnabled = Prefs.logToFile(c)
+        }
+
         // Журнал всегда живёт в памяти. В файл пишется только если включена галочка.
         fun log(msg: String) {
             android.util.Log.d("BtReconnect", msg)
@@ -157,8 +163,7 @@ class ReconnectService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        file = fileFor(this)
-        fileEnabled = Prefs.logToFile(this)
+        setup(this)
         lastGoodAt = System.currentTimeMillis()
 
         val ch = NotificationChannel("bt", "BT Reconnect", NotificationManager.IMPORTANCE_LOW)

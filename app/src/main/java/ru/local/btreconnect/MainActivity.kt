@@ -1,10 +1,16 @@
 package ru.local.btreconnect
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -44,17 +50,41 @@ class MainActivity : Activity() {
         }
     }
 
+    // Следим за изменением пар, чтобы список сразу обновлялся
+    private val bondReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            val st = i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1)
+            val prev = i.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, -1)
+            loadDevices()
+            render()
+            val msg = when {
+                st == BluetoothDevice.BOND_BONDED -> "Пара создана"
+                st == BluetoothDevice.BOND_NONE && prev == BluetoothDevice.BOND_BONDING ->
+                    "Спаривание не удалось или отменено"
+                st == BluetoothDevice.BOND_NONE && prev == BluetoothDevice.BOND_BONDED -> "Пара удалена"
+                else -> null
+            }
+            if (msg != null) Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ReconnectService.setup(this)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
         }
+        root.addView(TextView(this).apply {
+            text = versionText()
+            textSize = 12f
+            setTextColor(Color.GRAY)
+        })
         status = TextView(this).apply { textSize = 16f }
         root.addView(status)
         root.addView(TextView(this).apply {
-            text = "\nНажми на телефон: подключить сейчас, сделать основным или запасным:"
+            text = "\nНажми на телефон: подключить сейчас, сделать основным или запасным, разорвать пару:"
         })
 
         listView = ListView(this)
@@ -74,6 +104,8 @@ class MainActivity : Activity() {
         row.addView(button("Очистить выбор") { clearAll() },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         root.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        root.addView(button("Спарить новый телефон") { startPairing() },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val logCheck = CheckBox(this).apply {
             text = "Сохранять журнал в файл (переживёт перезагрузку ГУ)"
@@ -92,10 +124,21 @@ class MainActivity : Activity() {
 
         setContentView(root)
 
-        devices = BluetoothAdapter.getDefaultAdapter()?.bondedDevices
-            ?.toList()?.sortedBy { it.name ?: "" } ?: emptyList()
+        loadDevices()
         render()
         if (Prefs.primary(this) != null || Prefs.secondary(this) != null) sendCmd(null)
+    }
+
+    private fun versionText(): String = try {
+        val i = packageManager.getPackageInfo(packageName, 0)
+        "BT Reconnect ${i.versionName} (сборка ${i.longVersionCode})"
+    } catch (e: Exception) {
+        "BT Reconnect"
+    }
+
+    private fun loadDevices() {
+        devices = BluetoothAdapter.getDefaultAdapter()?.bondedDevices
+            ?.toList()?.sortedBy { it.name ?: "" } ?: emptyList()
     }
 
     private fun nameOf(mac: String?): String =
@@ -122,10 +165,15 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle(d.name ?: d.address)
             .setItems(
-                arrayOf("Подключить сейчас", "Сделать основным", "Сделать запасным", "Убрать из настроек")
+                arrayOf(
+                    "Подключить сейчас", "Сделать основным", "Сделать запасным",
+                    "Убрать из настроек", "Разорвать пару"
+                )
             ) { _, which ->
                 if (which == 0) {
                     sendCmd("connect", d.address)
+                } else if (which == 4) {
+                    confirmUnpair(d)
                 } else {
                     var p = Prefs.primary(this)
                     var s = Prefs.secondary(this)
@@ -143,13 +191,158 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // ---------- Разрыв пары ----------
+
+    private fun confirmUnpair(d: BluetoothDevice) {
+        val who = d.name ?: d.address
+        AlertDialog.Builder(this)
+            .setTitle("Разорвать пару с $who?")
+            .setMessage(
+                "Пара будет удалена с ГУ. Чтобы снова пользоваться этим телефоном, " +
+                    "его придётся спарить заново. На самом телефоне ГУ из списка лучше тоже удалить."
+            )
+            .setPositiveButton("Разорвать") { _, _ ->
+                ReconnectService.log("по кнопке в приложении: разрываю пару с $who")
+                val ok = try {
+                    d.javaClass.getMethod("removeBond").invoke(d) as? Boolean ?: false
+                } catch (e: Exception) {
+                    ReconnectService.log("removeBond() не вышел: ${e.javaClass.simpleName}")
+                    false
+                }
+                if (!ok) {
+                    Toast.makeText(
+                        this,
+                        "Не получилось. Удали пару в системных настройках bluetooth",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    // ---------- Сопряжение ----------
+
+    private fun startPairing() {
+        val a = BluetoothAdapter.getDefaultAdapter()
+        if (a == null || !a.isEnabled) {
+            Toast.makeText(this, "Сначала включи bluetooth", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            // Android требует это разрешение для поиска bluetooth-устройств
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION), 1)
+            return
+        }
+        showScanDialog(a)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != 1) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            startPairing()
+        } else {
+            Toast.makeText(
+                this, "Без разрешения на геолокацию Android не даёт искать устройства",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun showScanDialog(a: BluetoothAdapter) {
+        val found = mutableListOf<BluetoothDevice>()
+        val labels = mutableListOf<String>()
+        val listAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 16, 32, 0)
+        }
+        box.addView(TextView(this).apply {
+            text = "Включи bluetooth на телефоне и оставь открытыми его настройки bluetooth, " +
+                "иначе он не будет виден. Если телефон не нашёлся, нажми «Сделать ГУ видимым» " +
+                "и найди ГУ в списке на телефоне."
+            textSize = 13f
+        })
+        val lv = ListView(this)
+        lv.adapter = listAdapter
+        box.addView(lv, LinearLayout.LayoutParams(MATCH_PARENT, 600))
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Поиск телефонов…")
+            .setView(box)
+            .setNeutralButton("Сделать ГУ видимым") { _, _ ->
+                startActivity(
+                    Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                        .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120)
+                )
+            }
+            .setNegativeButton("Закрыть", null)
+            .create()
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                when (i.action) {
+                    BluetoothDevice.ACTION_FOUND -> {
+                        val d = i.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                            ?: return
+                        if (d.bondState == BluetoothDevice.BOND_BONDED) return
+                        if (found.any { it.address == d.address }) return
+                        found.add(d)
+                        labels.add("${d.name ?: "без имени"}\n${d.address}")
+                        listAdapter.notifyDataSetChanged()
+                    }
+                    BluetoothAdapter.ACTION_DISCOVERY_FINISHED ->
+                        dialog.setTitle("Поиск завершён, найдено: ${found.size}")
+                }
+            }
+        }
+
+        lv.setOnItemClickListener { _, _, pos, _ ->
+            val d = found[pos]
+            val who = d.name ?: d.address
+            a.cancelDiscovery()
+            dialog.dismiss()
+            Toast.makeText(
+                this, "Подтверди пару на телефоне и на ГУ", Toast.LENGTH_LONG
+            ).show()
+            ReconnectService.log("по кнопке в приложении: создаю пару с $who")
+            if (!d.createBond()) {
+                Toast.makeText(this, "Не удалось начать спаривание", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        dialog.setOnDismissListener {
+            try { a.cancelDiscovery() } catch (e: Exception) { }
+            try { unregisterReceiver(receiver) } catch (e: Exception) { }
+        }
+
+        registerReceiver(receiver, IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+        })
+        dialog.show()
+        if (!a.startDiscovery()) {
+            dialog.setTitle("Не удалось начать поиск")
+        }
+    }
+
+    // ---------- Остальное ----------
+
     // Переключение: основной и запасной меняются местами, активным становится новый основной
     private fun switchPhone() {
         val p = Prefs.primary(this)
         val s = Prefs.secondary(this)
         if (p == null || s == null) {
-            Toast.makeText(this, "Для переключения выбери и основной, и запасной телефон",
-                Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this, "Для переключения выбери и основной, и запасной телефон",
+                Toast.LENGTH_LONG
+            ).show()
             return
         }
         Prefs.set(this, s, p)
@@ -165,8 +358,10 @@ class MainActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Очистить выбор телефонов?")
-            .setMessage("Основной и запасной телефон будут сброшены, фоновая служба остановится. " +
-                "Сами пары на ГУ не удаляются.")
+            .setMessage(
+                "Основной и запасной телефон будут сброшены, фоновая служба остановится. " +
+                    "Сами пары на ГУ не удаляются."
+            )
             .setPositiveButton("Очистить") { _, _ ->
                 Prefs.set(this, null, null)
                 stopService(Intent(this, ReconnectService::class.java))
@@ -183,6 +378,17 @@ class MainActivity : Activity() {
         startForegroundService(i)
     }
 
-    override fun onResume() { super.onResume(); handler.post(refresh) }
-    override fun onPause() { super.onPause(); handler.removeCallbacks(refresh) }
+    override fun onResume() {
+        super.onResume()
+        registerReceiver(bondReceiver, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
+        loadDevices()
+        render()
+        handler.post(refresh)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        try { unregisterReceiver(bondReceiver) } catch (e: Exception) { }
+        handler.removeCallbacks(refresh)
+    }
 }

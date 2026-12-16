@@ -1,4 +1,4 @@
-BT Reconnect 1.3
+BT Reconnect 1.4
 Автоматическое переподключение bluetooth между головным устройством и телефоном.
 
 Сборка в Android Studio:
