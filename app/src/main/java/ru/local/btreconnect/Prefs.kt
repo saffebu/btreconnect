@@ -18,4 +18,11 @@ object Prefs {
             .putString("secondary_mac", secondary)
             .apply()
     }
+
+    // Сохранение журнала в файл по умолчанию выключено
+    fun logToFile(c: Context): Boolean = p(c).getBoolean("log_file", false)
+
+    fun setLogToFile(c: Context, value: Boolean) {
+        p(c).edit().putBoolean("log_file", value).apply()
+    }
 }

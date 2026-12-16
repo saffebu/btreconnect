@@ -29,15 +29,22 @@ class ReconnectService : Service() {
         const val SLOW_MS = 60_000L     // дальше
 
         private var file: File? = null
+        @Volatile var fileEnabled = false
+        val memLines = ArrayDeque<String>()
 
         fun fileFor(c: Context): File = File(c.filesDir, "log.txt")
 
-        // Журнал пишется в файл, поэтому переживает перезагрузку ГУ
+        // Журнал всегда живёт в памяти. В файл пишется только если включена галочка.
         fun log(msg: String) {
             android.util.Log.d("BtReconnect", msg)
+            val t = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()).format(Date())
+            synchronized(memLines) {
+                memLines.addFirst("$t  $msg")
+                while (memLines.size > 60) memLines.removeLast()
+            }
+            if (!fileEnabled) return
             val f = file ?: return
             try {
-                val t = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()).format(Date())
                 if (f.length() > 200_000) {
                     val keep = f.readLines().takeLast(800)
                     f.writeText(keep.joinToString("\n") + "\n")
@@ -77,7 +84,6 @@ class ReconnectService : Service() {
     private var lastGoodAt = 0L        // когда последний раз была связь или событие возврата в машину
     private var idleTicks = 0          // сколько проверок подряд никто не подключён
     private var backupTicks = 0        // сколько проверок подряд работает запасной
-    private var switchNow = false      // попросили срочно вернуть основной
     private var notBondedLogged = false
 
     private val listener = object : BluetoothProfile.ServiceListener {
@@ -152,6 +158,7 @@ class ReconnectService : Service() {
     override fun onCreate() {
         super.onCreate()
         file = fileFor(this)
+        fileEnabled = Prefs.logToFile(this)
         lastGoodAt = System.currentTimeMillis()
 
         val ch = NotificationChannel("bt", "BT Reconnect", NotificationManager.IMPORTANCE_LOW)
@@ -161,7 +168,8 @@ class ReconnectService : Service() {
         adapter = BluetoothAdapter.getDefaultAdapter()
         val a = adapter ?: run { log("bluetooth-адаптера нет"); stopSelf(); return }
 
-        log("служба запущена, версия 1.2")
+        val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }
+        log("служба запущена, версия $ver")
         for (mac in listOfNotNull(Prefs.primary(this), Prefs.secondary(this)).distinct()) {
             val d = a.getRemoteDevice(mac)
             log("при старте: ${nameOf(d)}: ${bondName(d.bondState)}")
@@ -190,12 +198,56 @@ class ReconnectService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.getBooleanExtra("switch_now", false) == true) {
-            switchNow = true
-            handler.removeCallbacks(tick)
-            handler.post(tick)
+        val cmd = intent?.getStringExtra("cmd")
+        val mac = intent?.getStringExtra("mac")
+        when (cmd) {
+            "check_now" -> {
+                lastGoodAt = System.currentTimeMillis()
+                handler.removeCallbacks(tick)
+                handler.post(tick)
+            }
+            "connect" -> if (mac != null) connectNow(mac)
+            "activate_primary" -> activatePrimary()
         }
         return START_STICKY
+    }
+
+    // Ручное подключение выбранного телефона
+    private fun connectNow(mac: String) {
+        val a = adapter ?: return
+        if (proxies.isEmpty()) { log("профили ещё не готовы, попробуй через пару секунд"); return }
+        val d = a.getRemoteDevice(mac)
+        if (d.bondState != BluetoothDevice.BOND_BONDED) {
+            log("${nameOf(d)} не спарен с ГУ, подключить нельзя")
+            return
+        }
+        lastGoodAt = System.currentTimeMillis()
+        log("ручное подключение: ${nameOf(d)}")
+        connectAll(d)
+    }
+
+    // Переключение: делаем активным основной телефон, остальные выбранные отключаем
+    private fun activatePrimary() {
+        val a = adapter ?: return
+        if (proxies.isEmpty()) { log("профили ещё не готовы, попробуй через пару секунд"); return }
+        val devices = listOfNotNull(Prefs.primary(this), Prefs.secondary(this)).distinct()
+            .map { a.getRemoteDevice(it) }
+            .filter { it.bondState == BluetoothDevice.BOND_BONDED }
+        if (devices.isEmpty()) { log("нет спаренных телефонов для переключения"); return }
+        val target = devices[0]
+        lastGoodAt = System.currentTimeMillis()
+        devices.drop(1).forEach { other ->
+            if (hasState(other, BluetoothProfile.STATE_CONNECTED)) {
+                log("отключаю ${nameOf(other)}")
+                disconnectAll(other)
+            }
+        }
+        if (hasState(target, BluetoothProfile.STATE_CONNECTED)) {
+            log("${nameOf(target)} уже подключён")
+        } else {
+            log("переключаю на ${nameOf(target)}")
+            handler.postDelayed({ connectAll(target) }, 1500)
+        }
     }
 
     private fun hasState(d: BluetoothDevice, state: Int): Boolean =
@@ -253,9 +305,9 @@ class ReconnectService : Service() {
                     }
                 }
                 if (active != first) {
-                    // работает запасной: раз в минуту (или сразу по кнопке) пробуем основной
+                    // работает запасной: раз в минуту пробуем вернуть основной
                     backupTicks++
-                    val time = switchNow || backupTicks % 4 == 0
+                    val time = backupTicks % 4 == 0
                     if (time && !hasState(first, BluetoothProfile.STATE_CONNECTING)) {
                         log("сейчас запасной, пробую вернуть ${nameOf(first)}")
                         connectAll(first)
@@ -263,20 +315,33 @@ class ReconnectService : Service() {
                 } else {
                     backupTicks = 0
                 }
-                switchNow = false
                 updateNotification("Подключено: ${nameOf(active)}")
             }
             devices.any { hasState(it, BluetoothProfile.STATE_CONNECTING) } ->
                 updateNotification("Подключаюсь…")
             else -> {
                 backupTicks = 0
-                switchNow = false
                 // три попытки основного, четвёртая запасного, и так по кругу
                 val target = if (devices.size > 1 && idleTicks % 4 == 3) devices[1] else first
                 idleTicks++
                 log("никто не подключён, пробую ${nameOf(target)}")
                 connectAll(target)
                 updateNotification("Ищу телефон")
+            }
+        }
+    }
+
+    private fun disconnectAll(d: BluetoothDevice) {
+        proxies.values.forEach { proxy ->
+            if (proxy.getConnectionState(d) == BluetoothProfile.STATE_CONNECTED) {
+                try {
+                    val m = proxy.javaClass.getMethod("disconnect", BluetoothDevice::class.java)
+                    m.isAccessible = true
+                    val ok = m.invoke(proxy, d)
+                    log("disconnect() вернул $ok")
+                } catch (e: Exception) {
+                    log("disconnect() не вышел: ${e.javaClass.simpleName} ${e.cause?.message ?: e.message}")
+                }
             }
         }
     }
