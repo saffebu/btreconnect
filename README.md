@@ -112,3 +112,7 @@ BT Reconnect делает это за тебя. Он работает в фон�
 **1.1**: основной и запасной телефон, иконка, более понятный текст на главном экране.
 
 **1.0**: первая версия, один телефон, автоподключение каждые 15 секунд.
+
+## Screenshots
+
+<img width="280" alt="Screenshot_20261216_155106_ru local btreconnect" src="https://github.com/user-attachments/assets/a81b04df-4652-478c-8ef3-36e73d7d71f0" />
