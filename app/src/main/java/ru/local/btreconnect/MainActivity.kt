@@ -29,6 +29,7 @@ import java.io.File
 class MainActivity : Activity() {
 
     private lateinit var status: TextView
+    private lateinit var stateLine: TextView
     private lateinit var logView: TextView
     private lateinit var listView: ListView
     private var devices: List<BluetoothDevice> = emptyList()
@@ -36,6 +37,9 @@ class MainActivity : Activity() {
 
     private val refresh = object : Runnable {
         override fun run() {
+            stateLine.text = "Состояние: ${ReconnectService.stateText}\n" +
+                "Подключилось само: ${Prefs.statSelf(this@MainActivity)}, " +
+                "с помощью приложения: ${Prefs.statOurs(this@MainActivity)}"
             logView.text = try {
                 if (Prefs.logToFile(this@MainActivity)) {
                     val f: File = ReconnectService.fileFor(this@MainActivity)
@@ -83,8 +87,19 @@ class MainActivity : Activity() {
         })
         status = TextView(this).apply { textSize = 16f }
         root.addView(status)
+        stateLine = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.DKGRAY)
+            // долгое нажатие сбрасывает счётчики
+            setOnLongClickListener {
+                Prefs.resetStats(this@MainActivity)
+                Toast.makeText(this@MainActivity, "Счётчики сброшены", Toast.LENGTH_SHORT).show()
+                true
+            }
+        }
+        root.addView(stateLine)
         root.addView(TextView(this).apply {
-            text = "\nНажми на телефон: подключить сейчас, сделать основным или запасным, разорвать пару:"
+            text = "\nНажми на телефон: подключить сейчас, сделать основным или резервным, разорвать пару:"
         })
 
         listView = ListView(this)
@@ -97,7 +112,7 @@ class MainActivity : Activity() {
             setOnClickListener { onClick() }
         }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(button("Подключить сейчас") { sendCmd("check_now") },
+        row.addView(button("Подключить сейчас") { connectNow() },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         row.addView(button("Переключить телефон") { switchPhone() },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -106,6 +121,16 @@ class MainActivity : Activity() {
         root.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(button("Спарить новый телефон") { startPairing() },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        val backupCheck = CheckBox(this).apply {
+            text = "Использовать резервный телефон"
+            isChecked = Prefs.useBackup(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                Prefs.setUseBackup(this@MainActivity, checked)
+                render()
+            }
+        }
+        root.addView(backupCheck, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val logCheck = CheckBox(this).apply {
             text = "Сохранять журнал в файл (переживёт перезагрузку ГУ)"
@@ -126,7 +151,7 @@ class MainActivity : Activity() {
 
         loadDevices()
         render()
-        if (Prefs.primary(this) != null || Prefs.secondary(this) != null) sendCmd(null)
+        if (Prefs.primary(this) != null) sendCmd(null)
     }
 
     private fun versionText(): String = try {
@@ -147,13 +172,15 @@ class MainActivity : Activity() {
     private fun render() {
         val p = Prefs.primary(this)
         val s = Prefs.secondary(this)
-        status.text = "Основной: ${nameOf(p)}\nЗапасной: ${nameOf(s)}"
+        val backupOn = Prefs.useBackup(this)
+        status.text = "Основной: ${nameOf(p)}\n" +
+            "Резервный: " + if (backupOn) nameOf(s) else "не используется (галочка снята)"
         listView.adapter = ArrayAdapter(
             this, android.R.layout.simple_list_item_1,
             devices.map {
-                val tag = when (it.address) {
-                    p -> "   [основной]"
-                    s -> "   [запасной]"
+                val tag = when {
+                    it.address == p -> "   [основной]"
+                    it.address == s && backupOn -> "   [резервный]"
                     else -> ""
                 }
                 "${it.name}\n${it.address}$tag"
@@ -161,34 +188,60 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun btReady(): Boolean {
+        val ok = BluetoothAdapter.getDefaultAdapter()?.isEnabled == true
+        if (!ok) {
+            Toast.makeText(this, "Bluetooth выключен. Его включает и выключает ГУ",
+                Toast.LENGTH_LONG).show()
+        }
+        return ok
+    }
+
+    private fun connectNow() {
+        if (btReady()) sendCmd("check_now")
+    }
+
     private fun askRole(d: BluetoothDevice) {
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        fun act(label: String, f: () -> Unit) { actions.add(label to f) }
+
+        act("Подключить сейчас") { if (btReady()) sendCmd("connect", d.address) }
+        act("Сделать основным") {
+            var p = Prefs.primary(this)
+            var s = Prefs.secondary(this)
+            if (s == d.address) s = p
+            p = d.address
+            saveRoles(p, s)
+        }
+        if (Prefs.useBackup(this)) {
+            act("Сделать резервным") {
+                var p = Prefs.primary(this)
+                var s = Prefs.secondary(this)
+                if (p == d.address) p = s
+                s = d.address
+                saveRoles(p, s)
+            }
+        }
+        act("Убрать из настроек") {
+            var p = Prefs.primary(this)
+            var s = Prefs.secondary(this)
+            if (p == d.address) p = null
+            if (s == d.address) s = null
+            saveRoles(p, s)
+        }
+        act("Разорвать пару") { confirmUnpair(d) }
+
         AlertDialog.Builder(this)
             .setTitle(d.name ?: d.address)
-            .setItems(
-                arrayOf(
-                    "Подключить сейчас", "Сделать основным", "Сделать запасным",
-                    "Убрать из настроек", "Разорвать пару"
-                )
-            ) { _, which ->
-                if (which == 0) {
-                    sendCmd("connect", d.address)
-                } else if (which == 4) {
-                    confirmUnpair(d)
-                } else {
-                    var p = Prefs.primary(this)
-                    var s = Prefs.secondary(this)
-                    when (which) {
-                        1 -> { if (s == d.address) s = p; p = d.address }
-                        2 -> { if (p == d.address) p = s; s = d.address }
-                        3 -> { if (p == d.address) p = null; if (s == d.address) s = null }
-                    }
-                    if (p == s) s = null
-                    Prefs.set(this, p, s)
-                    render()
-                    if (p != null || s != null) sendCmd(null)
-                }
-            }
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which -> actions[which].second() }
             .show()
+    }
+
+    private fun saveRoles(primary: String?, secondary: String?) {
+        val s = if (primary == secondary) null else secondary
+        Prefs.set(this, primary, s)
+        render()
+        if (primary != null) sendCmd(null)
     }
 
     // ---------- Разрыв пары ----------
@@ -226,7 +279,8 @@ class MainActivity : Activity() {
     private fun startPairing() {
         val a = BluetoothAdapter.getDefaultAdapter()
         if (a == null || !a.isEnabled) {
-            Toast.makeText(this, "Сначала включи bluetooth", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Bluetooth выключен. Его включает и выключает ГУ",
+                Toast.LENGTH_SHORT).show()
             return
         }
         if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) !=
@@ -334,17 +388,23 @@ class MainActivity : Activity() {
 
     // ---------- Остальное ----------
 
-    // Переключение: основной и запасной меняются местами, активным становится новый основной
+    // Переключение: основной и резервный меняются местами, активным становится новый основной
     private fun switchPhone() {
         val p = Prefs.primary(this)
         val s = Prefs.secondary(this)
+        if (!Prefs.useBackup(this)) {
+            Toast.makeText(this, "Включи галочку «Использовать резервный телефон»",
+                Toast.LENGTH_LONG).show()
+            return
+        }
         if (p == null || s == null) {
             Toast.makeText(
-                this, "Для переключения выбери и основной, и запасной телефон",
+                this, "Для переключения выбери и основной, и резервный телефон",
                 Toast.LENGTH_LONG
             ).show()
             return
         }
+        if (!btReady()) return
         Prefs.set(this, s, p)
         render()
         sendCmd("activate_primary")
@@ -359,7 +419,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Очистить выбор телефонов?")
             .setMessage(
-                "Основной и запасной телефон будут сброшены, фоновая служба остановится. " +
+                "Основной и резервный телефон будут сброшены, фоновая служба остановится. " +
                     "Сами пары на ГУ не удаляются."
             )
             .setPositiveButton("Очистить") { _, _ ->

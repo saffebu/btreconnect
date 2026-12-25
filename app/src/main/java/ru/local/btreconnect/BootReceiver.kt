@@ -6,7 +6,7 @@ import android.content.Intent
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (Prefs.primary(context) != null || Prefs.secondary(context) != null) {
+        if (Prefs.primary(context) != null) {
             context.startForegroundService(Intent(context, ReconnectService::class.java))
         }
     }

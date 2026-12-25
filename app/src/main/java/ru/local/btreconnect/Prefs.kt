@@ -19,10 +19,31 @@ object Prefs {
             .apply()
     }
 
+    // Резервный телефон работает только при включённой галочке
+    fun useBackup(c: Context): Boolean = p(c).getBoolean("use_backup", false)
+
+    fun setUseBackup(c: Context, value: Boolean) {
+        p(c).edit().putBoolean("use_backup", value).apply()
+    }
+
     // Сохранение журнала в файл по умолчанию выключено
     fun logToFile(c: Context): Boolean = p(c).getBoolean("log_file", false)
 
     fun setLogToFile(c: Context, value: Boolean) {
         p(c).edit().putBoolean("log_file", value).apply()
+    }
+
+    // Счётчики: сколько раз телефон подключился сам и сколько с помощью приложения
+    fun statSelf(c: Context): Int = p(c).getInt("stat_self", 0)
+
+    fun statOurs(c: Context): Int = p(c).getInt("stat_ours", 0)
+
+    fun addStat(c: Context, ours: Boolean) {
+        val key = if (ours) "stat_ours" else "stat_self"
+        p(c).edit().putInt(key, p(c).getInt(key, 0) + 1).apply()
+    }
+
+    fun resetStats(c: Context) {
+        p(c).edit().remove("stat_self").remove("stat_ours").apply()
     }
 }
