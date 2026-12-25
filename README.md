@@ -125,4 +125,4 @@ BT Reconnect работает в фоне и вовремя помогает: е
 
 ## Screenshot
 
-<img width="591" height="1280" alt="IMAGE 2026-12-25 12_53_26" src="https://github.com/user-attachments/assets/3cff70e3-df58-48c7-8907-62a3622ee5b8" />
+<img width="280" alt="IMAGE 2026-12-25 12_53_26" src="https://github.com/user-attachments/assets/3cff70e3-df58-48c7-8907-62a3622ee5b8" />
