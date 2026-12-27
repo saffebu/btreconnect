@@ -111,6 +111,18 @@ class ReconnectService : Service() {
     private var notBondedLogged = false
     private var noProxyLogged = false
 
+    // Переключение телефонов
+    private var swActive = false
+    private var swTarget: BluetoothDevice? = null
+    private var swOlds: List<BluetoothDevice> = emptyList()
+    private var swEnhanced = false
+    private var swTries = 0
+    private var swPhase = "disc"
+    private var swPhaseStart = 0L
+    private var swDiscRetried = false
+    private var swLastLog = 0L
+    private var restoreNotBefore = 0L
+
     private val listener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
             proxies[profile] = proxy
@@ -154,6 +166,22 @@ class ReconnectService : Service() {
                     log("событие: ГУ выключается")
                     shuttingDown = true
                 }
+                else -> {
+                    // Состояния профилей: видно, кто и когда подключается и отключается
+                    val act = i.action
+                    if (act != null && act.endsWith("CONNECTION_STATE_CHANGED") && dev != null) {
+                        val st = i.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                        val prev = i.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, -1)
+                        val prof = when {
+                            act.contains("a2dp-sink") -> "A2DP-приёмник"
+                            act.contains("headsetclient") -> "громкая связь"
+                            act.contains("a2dp") -> "A2DP"
+                            act.contains("headset") -> "Headset"
+                            else -> "профиль"
+                        }
+                        log("$prof: $who: ${stateName(prev)} -> ${stateName(st)}")
+                    }
+                }
             }
             refreshState()
         }
@@ -164,7 +192,8 @@ class ReconnectService : Service() {
             try {
                 refreshState()
                 trackConnection()
-                if (lastGate == "open") checkConnection()
+                maybeRestore()
+                if (lastGate == "open" && !swActive) checkConnection()
             } catch (e: Exception) {
                 log("ошибка: ${e.message}")
             }
@@ -205,6 +234,10 @@ class ReconnectService : Service() {
             addAction(Intent.ACTION_POWER_DISCONNECTED)
             addAction(Intent.ACTION_SHUTDOWN)
             addAction("android.intent.action.QUICKBOOT_POWEROFF")
+            addAction("android.bluetooth.a2dp-sink.profile.action.CONNECTION_STATE_CHANGED")
+            addAction("android.bluetooth.headsetclient.profile.action.CONNECTION_STATE_CHANGED")
+            addAction("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED")
+            addAction("android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED")
         })
         refreshState()
         handler.postDelayed(tick, 3000)
@@ -216,7 +249,7 @@ class ReconnectService : Service() {
         when (cmd) {
             "check_now" -> manualConnect(null)
             "connect" -> if (mac != null) manualConnect(mac)
-            "activate_primary" -> activatePrimary()
+            "activate_primary" -> startSwitch()
         }
         return START_STICKY
     }
@@ -425,10 +458,34 @@ class ReconnectService : Service() {
         connectAll(target)
     }
 
-    // Ручное переключение: активным становится основной, другой телефон отключается
-    private fun activatePrimary() {
+    // ---------- Переключение телефонов ----------
+
+    private fun stateName(st: Int): String = when (st) {
+        BluetoothProfile.STATE_CONNECTED -> "подключён"
+        BluetoothProfile.STATE_CONNECTING -> "подключается"
+        BluetoothProfile.STATE_DISCONNECTING -> "отключается"
+        BluetoothProfile.STATE_DISCONNECTED -> "отключён"
+        else -> "?"
+    }
+
+    // Состояние телефона по каждому профилю, например "11:подключён, 16:отключён"
+    private fun describe(d: BluetoothDevice): String =
+        proxies.entries.joinToString(", ") { e -> "${e.key}:${stateName(e.value.getConnectionState(d))}" }
+
+    private fun snapshot(): String {
+        val names = proxies.values.flatMap { it.connectedDevices }.map { nameOf(it) }.distinct()
+        return if (names.isEmpty()) "никто не подключён" else "подключено: " + names.joinToString(", ")
+    }
+
+    // Ручное переключение: активным становится основной, другой телефон отключается.
+    // Процедура с проверкой: отключили старый, дождались, подключили новый, дождались, повторили при неудаче.
+    private fun startSwitch() {
         val a = adapter ?: return
         refreshState()
+        if (swActive) {
+            log("переключение уже идёт")
+            return
+        }
         if (!btOn || proxies.isEmpty()) {
             log("Bluetooth не готов, переключить нельзя")
             return
@@ -441,19 +498,183 @@ class ReconnectService : Service() {
             return
         }
         val target = devices[0]
-        devices.drop(1).forEach { other ->
-            if (hasState(other, BluetoothProfile.STATE_CONNECTED)) {
-                log("отключаю ${nameOf(other)}")
-                disconnectAll(other)
+        val olds = devices.drop(1)
+        log("ПЕРЕКЛЮЧЕНИЕ: цель ${nameOf(target)} [${describe(target)}]" +
+            olds.joinToString("") { "; старый ${nameOf(it)} [${describe(it)}]" })
+
+        val oldConnected = olds.any { hasState(it, BluetoothProfile.STATE_CONNECTED) }
+        if (hasState(target, BluetoothProfile.STATE_CONNECTED) && !oldConnected) {
+            log("уже подключён только ${nameOf(target)}, менять нечего")
+            return
+        }
+
+        swActive = true
+        swTarget = target
+        swOlds = olds
+        swEnhanced = Prefs.enhancedSwitch(this)
+        swTries = 0
+        lastAttemptAt = SystemClock.elapsedRealtime()
+        updateNotification("Переключаю телефон")
+        if (swEnhanced && olds.isNotEmpty()) {
+            restorePriorities() // если что-то осталось от прошлого раза
+            blockPriorities(olds)
+        } else {
+            log("усиленное переключение выключено")
+        }
+        beginDisconnect()
+    }
+
+    private fun beginDisconnect() {
+        swPhase = "disc"
+        swPhaseStart = SystemClock.elapsedRealtime()
+        swDiscRetried = false
+        swOlds.forEach { old ->
+            if (hasState(old, BluetoothProfile.STATE_CONNECTED)) {
+                log("отключаю ${nameOf(old)}")
+                disconnectAll(old)
             }
         }
-        if (hasState(target, BluetoothProfile.STATE_CONNECTED)) {
-            log("${nameOf(target)} уже подключён")
-        } else {
-            log("переключаю на ${nameOf(target)}")
-            lastAttemptAt = SystemClock.elapsedRealtime()
-            handler.postDelayed({ connectAll(target) }, 1500)
+        handler.removeCallbacks(swPoll)
+        handler.postDelayed(swPoll, 1000)
+    }
+
+    private val swPoll = object : Runnable {
+        override fun run() {
+            if (!swActive) return
+            val t = swTarget
+            if (t == null) {
+                finishSwitch(false, "нет цели")
+                return
+            }
+            if (!btOn || proxies.isEmpty()) {
+                finishSwitch(false, "Bluetooth стал недоступен")
+                return
+            }
+            val now = SystemClock.elapsedRealtime()
+            val elapsed = now - swPhaseStart
+            val oldBusy = swOlds.any { hasState(it, BluetoothProfile.STATE_CONNECTED) }
+
+            if (swPhase == "disc") {
+                if (oldBusy && !swDiscRetried && elapsed > 5_000L) {
+                    swDiscRetried = true
+                    log("старый телефон ещё подключён, отправляю отключение повторно")
+                    swOlds.forEach { if (hasState(it, BluetoothProfile.STATE_CONNECTED)) disconnectAll(it) }
+                }
+                if (!oldBusy || elapsed > 10_000L) {
+                    if (oldBusy) {
+                        log("старый телефон не отключился за 10 с" +
+                            swOlds.joinToString("") { " [${nameOf(it)}: ${describe(it)}]" })
+                    } else {
+                        log("старый телефон отключён за ${elapsed / 1000} с")
+                    }
+                    swPhase = "conn"
+                    swPhaseStart = now
+                    log("подключаю ${nameOf(t)}")
+                    connectAll(t)
+                }
+            } else {
+                if (hasState(t, BluetoothProfile.STATE_CONNECTED)) {
+                    finishSwitch(true, "${nameOf(t)} подключён за ${elapsed / 1000} с")
+                    return
+                }
+                if (elapsed > 15_000L) {
+                    swTries++
+                    if (swTries < 3) {
+                        log("попытка $swTries не удалась [${describe(t)}], повторяю")
+                        beginDisconnect()
+                        return
+                    }
+                    finishSwitch(false, "${nameOf(t)} не подключился за 3 попытки [${describe(t)}]")
+                    return
+                }
+            }
+            if (now - swLastLog > 3000L) {
+                swLastLog = now
+                log("жду: цель [${describe(t)}]" +
+                    swOlds.joinToString("") { "; старый ${nameOf(it)} [${describe(it)}]" })
+            }
+            handler.postDelayed(this, 1000)
         }
+    }
+
+    private fun finishSwitch(ok: Boolean, why: String) {
+        swActive = false
+        handler.removeCallbacks(swPoll)
+        log(if (ok) "ПЕРЕКЛЮЧЕНИЕ УДАЛОСЬ: $why" else "ПЕРЕКЛЮЧЕНИЕ НЕ УДАЛОСЬ: $why")
+        updateNotification(if (ok) "Переключено" else "Переключение не удалось")
+        // Наблюдаем, что произойдёт дальше без нашего вмешательства (например, вернёт ли GUHub прежний телефон)
+        handler.postDelayed({ log("через 30 с после переключения: ${snapshot()}") }, 30_000L)
+        handler.postDelayed({ log("через 60 с после переключения: ${snapshot()}") }, 60_000L)
+        if (swEnhanced) {
+            val delay = if (ok) 15_000L else 3_000L
+            restoreNotBefore = SystemClock.elapsedRealtime() + delay
+            handler.postDelayed({ restorePriorities() }, delay)
+        }
+    }
+
+    // ---------- Временный запрет подключения старому телефону ----------
+
+    private fun getPriorityReflect(p: BluetoothProfile, d: BluetoothDevice): Int = try {
+        val m = p.javaClass.getMethod("getPriority", BluetoothDevice::class.java)
+        (m.invoke(p, d) as? Int) ?: -1
+    } catch (e: Exception) {
+        -1
+    }
+
+    private fun setPriorityReflect(p: BluetoothProfile, d: BluetoothDevice, value: Int): Boolean = try {
+        val m = p.javaClass.getMethod("setPriority", BluetoothDevice::class.java, Int::class.javaPrimitiveType)
+        (m.invoke(p, d, value) as? Boolean) ?: false
+    } catch (e: Exception) {
+        log("setPriority не вышел: ${e.javaClass.simpleName} ${e.cause?.message ?: e.message}")
+        false
+    }
+
+    private fun blockPriorities(list: List<BluetoothDevice>) {
+        val saved = StringBuilder(Prefs.pendingRestore(this))
+        for (d in list) {
+            for ((id, p) in proxies) {
+                val prev = getPriorityReflect(p, d)
+                val ok = setPriorityReflect(p, d, 0)
+                log("запрет подключения ${nameOf(d)} в профиле $id: было $prev, результат $ok")
+                if (ok) saved.append("$id|${d.address}|$prev;")
+            }
+        }
+        Prefs.setPendingRestore(this, saved.toString())
+    }
+
+    private fun restorePriorities() {
+        val pending = Prefs.pendingRestore(this)
+        if (pending.isEmpty()) return
+        val a = adapter ?: return
+        if (!btOn || proxies.isEmpty()) {
+            log("не могу вернуть разрешения подключения: профили недоступны, сделаю позже")
+            return
+        }
+        val remain = StringBuilder()
+        for (rec in pending.split(";").filter { it.isNotBlank() }) {
+            val parts = rec.split("|")
+            if (parts.size != 3) continue
+            val id = parts[0].toIntOrNull() ?: continue
+            val prev = parts[2].toIntOrNull() ?: -1
+            val p = proxies[id]
+            if (p == null) {
+                remain.append(rec).append(';')
+                continue
+            }
+            val target = if (prev < 0) 100 else prev
+            val ok = setPriorityReflect(p, a.getRemoteDevice(parts[1]), target)
+            log("возвращаю разрешение подключения ${parts[1]} в профиле $id: $target, результат $ok")
+            if (!ok) remain.append(rec).append(';')
+        }
+        Prefs.setPendingRestore(this, remain.toString())
+        if (remain.isNotEmpty()) restoreNotBefore = SystemClock.elapsedRealtime() + 30_000L
+    }
+
+    private fun maybeRestore() {
+        if (swActive || !btOn || !screenOn || proxies.isEmpty()) return
+        if (Prefs.pendingRestore(this).isEmpty()) return
+        if (SystemClock.elapsedRealtime() < restoreNotBefore) return
+        restorePriorities()
     }
 
     private fun nameOf(d: BluetoothDevice): String {
@@ -505,6 +726,7 @@ class ReconnectService : Service() {
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         try { unregisterReceiver(receiver) } catch (_: Exception) {}
+        try { restorePriorities() } catch (_: Exception) {}
         closeProxies()
         stateText = "служба остановлена"
         super.onDestroy()

@@ -46,4 +46,18 @@ object Prefs {
     fun resetStats(c: Context) {
         p(c).edit().remove("stat_self").remove("stat_ours").apply()
     }
+
+    // Усиленное переключение: на время смены телефона запрещаем старому подключаться
+    fun enhancedSwitch(c: Context): Boolean = p(c).getBoolean("enhanced_switch", true)
+
+    fun setEnhancedSwitch(c: Context, value: Boolean) {
+        p(c).edit().putBoolean("enhanced_switch", value).apply()
+    }
+
+    // Что нужно вернуть после временного запрета: "профиль|адрес|было;..."
+    fun pendingRestore(c: Context): String = p(c).getString("pending_restore", "") ?: ""
+
+    fun setPendingRestore(c: Context, value: String) {
+        p(c).edit().putString("pending_restore", value).apply()
+    }
 }

@@ -132,6 +132,15 @@ class MainActivity : Activity() {
         }
         root.addView(backupCheck, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
+        val enhCheck = CheckBox(this).apply {
+            text = "Усиленное переключение: на время смены запрещать старому телефону подключаться"
+            isChecked = Prefs.enhancedSwitch(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                Prefs.setEnhancedSwitch(this@MainActivity, checked)
+            }
+        }
+        root.addView(enhCheck, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
         val logCheck = CheckBox(this).apply {
             text = "Сохранять журнал в файл (переживёт перезагрузку ГУ)"
             isChecked = Prefs.logToFile(this@MainActivity)
